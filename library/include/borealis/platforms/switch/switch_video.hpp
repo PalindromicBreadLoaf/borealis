@@ -22,6 +22,7 @@ limitations under the License.
 #include <switch.h>
 
 #include <borealis/core/video.hpp>
+#include <borealis/platforms/switch/switch_stereo.hpp>
 #include <deko3d.hpp>
 #include <nanovg/dk_renderer.hpp>
 #include <optional>
@@ -68,6 +69,8 @@ class SwitchVideoContext : public VideoContext
 
     void queueFlush();
 
+    void setStereo(bool enabled, const StereoMenuParams& params);
+
   private:
     _LibNXEvent defaultDisplayResolutionChangeEvent;
     bool displayResolutionChangeEventReady = true;
@@ -77,6 +80,7 @@ class SwitchVideoContext : public VideoContext
     void createFramebufferResources();
 
     void destroyFramebufferResources();
+    void recordStereoBlits();
 
     float framebufferWidth, framebufferHeight;
     int imageSlot;
@@ -91,6 +95,13 @@ class SwitchVideoContext : public VideoContext
 
     dk::Image framebuffers[FRAMEBUFFERS_COUNT];
     CMemPool::Handle framebuffersHandles[FRAMEBUFFERS_COUNT];
+
+    bool stereoEnabled = false;
+    StereoMenuParams stereoParams;
+    dk::Image stereoTarget;
+    CMemPool::Handle stereoTargetHandle;
+    dk::UniqueCmdBuf blitCmdbuf;
+    DkCmdList stereoBlitLists[FRAMEBUFFERS_COUNT];
 
     DkCmdList framebuffersCmdLists[FRAMEBUFFERS_COUNT];
     DkCmdList renderCmdlist;

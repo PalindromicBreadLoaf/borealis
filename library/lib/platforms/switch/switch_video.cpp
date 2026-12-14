@@ -17,10 +17,14 @@ limitations under the License.
 */
 
 #include <borealis/core/application.hpp>
+#include <borealis/platforms/switch/switch_stereo.hpp>
 #include <borealis/platforms/switch/switch_video.hpp>
 
 // nanovg implementation
 #include <nanovg_dk.h>
+
+#include <algorithm>
+#include <cstdlib>
 
 #define HANDHELD_WIDTH 1280.0f
 #define HANDHELD_HEIGHT 720.0f
@@ -37,8 +41,39 @@ namespace brls
 
 static constexpr const unsigned STATIC_CMD_SIZE = 0x1000;
 
+static bool stereoActive = false;
+
+struct StereoRects
+{
+    DkImageRect left;
+    DkImageRect right;
+};
+
+static StereoRects stereoRects { {}, {} };
+
+static StereoRects computeStereoRects(uint32_t width, uint32_t height, const StereoMenuParams& params)
+{
+    const uint32_t eyeWidth = width / 2;
+    if (!params.labo)
+        return { { 0, 0, 0, eyeWidth, height, 1 }, { eyeWidth, 0, 0, width - eyeWidth, height, 1 } };
+
+    const uint32_t size      = static_cast<uint32_t>(std::clamp(params.sizePercent, 30, 100));
+    const uint32_t contentW  = std::max(1u, eyeWidth * size / 100);
+    const uint32_t contentH  = std::max(1u, height * size / 100);
+    const int centeredX      = static_cast<int>((eyeWidth - contentW) / 2);
+    const int centeredY      = static_cast<int>((height - contentH) / 2);
+    const int userX          = std::clamp(params.xShiftPercent, -100, 100) * centeredX / 100;
+    const int userY          = std::clamp(params.yShiftPercent, -100, 100) * centeredY / 100;
+    const uint32_t y         = static_cast<uint32_t>(centeredY + userY);
+    const uint32_t leftX     = static_cast<uint32_t>(centeredX + userX);
+    const uint32_t rightX    = static_cast<uint32_t>(static_cast<int>(eyeWidth) + centeredX - userX);
+    return { { leftX, y, 0, contentW, contentH, 1 }, { rightX, y, 0, contentW, contentH, 1 } };
+}
+
 SwitchVideoContext::SwitchVideoContext()
 {
+    stereoActive = false;
+
     // Get display resolution change event
     Result rc = appletGetDefaultDisplayResolutionChangeEvent(&this->defaultDisplayResolutionChangeEvent);
 
@@ -63,6 +98,10 @@ SwitchVideoContext::SwitchVideoContext()
     this->cmdbuf            = dk::CmdBufMaker { device }.create();
     CMemPool::Handle cmdmem = this->dataPool->allocate(STATIC_CMD_SIZE);
     cmdbuf.addMemory(cmdmem.getMemBlock(), cmdmem.getOffset(), cmdmem.getSize());
+
+    this->blitCmdbuf        = dk::CmdBufMaker { device }.create();
+    CMemPool::Handle blitmem = this->dataPool->allocate(STATIC_CMD_SIZE);
+    blitCmdbuf.addMemory(blitmem.getMemBlock(), blitmem.getOffset(), blitmem.getSize());
 
     // Create framebuffer resources
     this->createFramebufferResources();
@@ -90,6 +129,20 @@ void SwitchVideoContext::createFramebufferResources()
     this->depthBufferHandle = this->imagesPool->allocate(depthBufferLayout.getSize(), depthBufferLayout.getAlignment());
     this->depthBuffer.initialize(depthBufferLayout, depthBufferHandle.getMemBlock(), depthBufferHandle.getOffset());
 
+    // In stereo mode the UI is drawn to this image first then squeezed into both halves of the
+    // framebuffer.
+    if (this->stereoEnabled)
+    {
+        dk::ImageLayout stereoLayout;
+        dk::ImageLayoutMaker { this->device }
+            .setFlags(DkImageFlags_UsageRender | DkImageFlags_Usage2DEngine)
+            .setFormat(DkImageFormat_RGBA8_Unorm)
+            .setDimensions(this->framebufferWidth, this->framebufferHeight)
+            .initialize(stereoLayout);
+        this->stereoTargetHandle = this->imagesPool->allocate(stereoLayout.getSize(), stereoLayout.getAlignment());
+        this->stereoTarget.initialize(stereoLayout, stereoTargetHandle.getMemBlock(), stereoTargetHandle.getOffset());
+    }
+
     // Create layout for the framebuffers
     dk::ImageLayout framebufferLayout;
     dk::ImageLayoutMaker { device }
@@ -110,7 +163,7 @@ void SwitchVideoContext::createFramebufferResources()
         this->framebuffers[i].initialize(framebufferLayout, framebuffersHandles[i].getMemBlock(), framebuffersHandles[i].getOffset());
 
         // Generate a command list that binds it
-        dk::ImageView colorTarget { this->framebuffers[i] }, depthTarget { depthBuffer };
+        dk::ImageView colorTarget { this->stereoEnabled ? this->stereoTarget : this->framebuffers[i] }, depthTarget { depthBuffer };
         this->cmdbuf.bindRenderTargets(&colorTarget, &depthTarget);
         framebuffersCmdLists[i] = this->cmdbuf.finishList();
 
@@ -123,6 +176,83 @@ void SwitchVideoContext::createFramebufferResources()
 
     // Generate the main rendering cmdlist
     this->recordStaticCommands();
+    this->recordStereoBlits();
+}
+
+void SwitchVideoContext::recordStereoBlits()
+{
+    this->blitCmdbuf.clear();
+    if (!this->stereoEnabled)
+        return;
+
+    const uint32_t width  = static_cast<uint32_t>(this->framebufferWidth);
+    const uint32_t height = static_cast<uint32_t>(this->framebufferHeight);
+    const uint32_t shift  = static_cast<uint32_t>(std::min<int>(std::abs(this->stereoParams.depth), width / 8));
+    const uint32_t crop_w = width - shift;
+    const bool pop_out    = this->stereoParams.depth >= 0;
+
+    const DkImageRect left_src { pop_out ? 0u : shift, 0, 0, crop_w, height, 1 };
+    const DkImageRect right_src { pop_out ? shift : 0u, 0, 0, crop_w, height, 1 };
+    stereoRects                     = computeStereoRects(width, height, this->stereoParams);
+    const DkImageRect left_dst      = stereoRects.left;
+    const DkImageRect right_dst     = stereoRects.right;
+
+    for (unsigned i = 0; i < FRAMEBUFFERS_COUNT; i++)
+    {
+        dk::ImageView src { this->stereoTarget }, dst { this->framebuffers[i] };
+        if (this->stereoParams.labo)
+        {
+            this->blitCmdbuf.bindRenderTargets(&dst);
+            this->blitCmdbuf.clearColor(0, DkColorMask_RGBA, 0.0f, 0.0f, 0.0f, 1.0f);
+        }
+        this->blitCmdbuf.barrier(DkBarrier_Full, DkInvalidateFlags_Image | DkInvalidateFlags_L2Cache);
+        this->blitCmdbuf.blitImage(src, left_src, dst, left_dst, DkBlitFlag_FilterLinear);
+        this->blitCmdbuf.blitImage(src, right_src, dst, right_dst, DkBlitFlag_FilterLinear);
+        this->stereoBlitLists[i] = this->blitCmdbuf.finishList();
+    }
+}
+
+void SwitchVideoContext::setStereo(bool enabled, const StereoMenuParams& params)
+{
+    if (enabled == this->stereoEnabled && (!enabled || params == this->stereoParams))
+        return;
+
+    const bool target_changes = enabled != this->stereoEnabled;
+    this->stereoEnabled       = enabled;
+    this->stereoParams        = params;
+    stereoActive              = enabled;
+
+    if (target_changes)
+    {
+        this->resetFramebuffer();
+    }
+    else
+    {
+        this->queue.waitIdle();
+        this->recordStereoBlits();
+    }
+}
+
+void setStereoMenu(bool enabled, const StereoMenuParams& params)
+{
+    if (auto* context = static_cast<SwitchVideoContext*>(Application::getPlatform()->getVideoContext()))
+        context->setStereo(enabled, params);
+}
+
+bool isStereoMenuActive()
+{
+    return stereoActive;
+}
+
+void stereoMenuTouchToUi(float& x, float& y)
+{
+    constexpr float panelW = 1280.0f, panelH = 720.0f;
+    const bool rightEye    = x >= panelW / 2.0f;
+    const DkImageRect& r   = rightEye ? stereoRects.right : stereoRects.left;
+    if (r.width == 0 || r.height == 0)
+        return;
+    x = (x - static_cast<float>(r.x)) / static_cast<float>(r.width) * panelW;
+    y = (y - static_cast<float>(r.y)) / static_cast<float>(r.height) * panelH;
 }
 
 void SwitchVideoContext::recordStaticCommands()
@@ -226,6 +356,9 @@ void SwitchVideoContext::beginFrame()
 
 void SwitchVideoContext::endFrame()
 {
+    if (this->stereoEnabled)
+        queue.submitCommands(this->stereoBlitLists[this->imageSlot]);
+
     // Now that we are done rendering, present it to the screen
     queue.presentImage(this->swapchain, this->imageSlot);
 }
@@ -257,6 +390,9 @@ void SwitchVideoContext::destroyFramebufferResources()
 
     // Destroy the depth buffer
     depthBufferHandle.destroy();
+
+    if (this->stereoTargetHandle)
+        this->stereoTargetHandle.destroy();
 }
 
 void SwitchVideoContext::appletCallback(AppletHookType hookType)

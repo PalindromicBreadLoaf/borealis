@@ -18,6 +18,7 @@
 
 #include <borealis/core/application.hpp>
 #include <borealis/platforms/switch/switch_input.hpp>
+#include <borealis/platforms/switch/switch_stereo.hpp>
 
 namespace brls
 {
@@ -461,8 +462,12 @@ void SwitchInputManager::updateTouchStates(std::vector<RawTouchState>* states)
             RawTouchState state;
             state.pressed    = true;
             state.fingerId   = hidState.touches[i].finger_id;
-            state.position.x = hidState.touches[i].x / Application::windowScale;
-            state.position.y = hidState.touches[i].y / Application::windowScale;
+            float touch_x    = hidState.touches[i].x;
+            float touch_y    = hidState.touches[i].y;
+            if (isStereoMenuActive())
+                stereoMenuTouchToUi(touch_x, touch_y);
+            state.position.x = touch_x / Application::windowScale;
+            state.position.y = touch_y / Application::windowScale;
             states->push_back(state);
         }
 #ifdef __SWITCH2__
